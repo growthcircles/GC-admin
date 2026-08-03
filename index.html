@@ -135,13 +135,20 @@ function flatModules() {
 
 // ---- Content management ----
 async function addCourse(id, title, icon) {
-  if (!id || !title) return;
-  await sb.from("courses").insert({ id, title, icon, sort_order: Object.keys(state.courses).length + 1 });
+  if (!id || !title) { alert("Course ID and Title are both required."); return; }
+  const { error } = await sb.from("courses").insert({ id, title, icon, sort_order: Object.keys(state.courses).length + 1 });
+  if (error) { alert("Couldn't save: " + error.message); return; }
   await loadAll();
 }
 async function deleteCourse(id) { await sb.from("courses").delete().eq("id", id); await loadAll(); }
 async function addModule(form) {
-  if (!form.id || !form.courseId || !form.title || !form.quizQuestion) return;
+  const missing = [];
+  if (!form.id) missing.push("Module ID");
+  if (!form.courseId) missing.push("Course");
+  if (!form.title) missing.push("Title");
+  if (!form.quizQuestion) missing.push("Quiz question");
+  if (form.questionType === "match" && (!form.matchPairs || form.matchPairs.length === 0)) missing.push("at least one match pair");
+  if (missing.length > 0) { alert("Missing before this can be saved: " + missing.join(", ")); return; }
   const payload = {
     id: form.id, course_id: form.courseId, title: form.title, read_content: form.read,
     read_time: form.readTime, tip: form.tip, quiz_question: form.quizQuestion, question_type: form.questionType,
@@ -160,7 +167,8 @@ async function addModule(form) {
     payload.match_pairs = JSON.stringify((form.matchPairs || []).filter(p => p.left && p.right));
     payload.quiz_options = JSON.stringify([]);
   }
-  await sb.from("modules").insert(payload);
+  const { error } = await sb.from("modules").insert(payload);
+  if (error) { alert("Couldn't save: " + error.message); return; }
   await loadAll();
 }
 async function deleteModule(id) { await sb.from("modules").delete().eq("id", id); await loadAll(); }
