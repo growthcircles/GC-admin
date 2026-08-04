@@ -235,9 +235,25 @@ function render() {
 function renderLogin() {
   const wrap = document.createElement("div"); wrap.className = "login-wrap";
   wrap.innerHTML = `<img src="${LOGO}" alt="" style="height:32px; margin:0 auto 20px;"><h1>Admin sign in</h1><p class="subtitle">This is the admin console, not the learner app.</p>`;
+
+  const pwEmail = document.createElement("input"); pwEmail.type = "email"; pwEmail.placeholder = "you@company.com";
+  const pwField = document.createElement("input"); pwField.type = "password"; pwField.placeholder = "Password"; pwField.style.marginTop = "0";
+  wrap.appendChild(pwEmail); wrap.appendChild(pwField);
+  const pwBtn = document.createElement("button"); pwBtn.className = "btn"; pwBtn.style.width = "100%"; pwBtn.textContent = "Sign in with password";
+  pwBtn.onclick = async () => {
+    if (!pwEmail.value || !pwField.value) return;
+    state.loginStatus = "Signing in..."; render();
+    const { error } = await sb.auth.signInWithPassword({ email: pwEmail.value, password: pwField.value });
+    if (error) { state.loginStatus = "Incorrect email or password."; render(); }
+  };
+  wrap.appendChild(pwBtn);
+
+  const divider = document.createElement("p"); divider.className = "subtitle"; divider.style.margin = "20px 0 12px"; divider.textContent = "or, no password set up yet";
+  wrap.appendChild(divider);
+
   const input = document.createElement("input"); input.type = "email"; input.placeholder = "you@company.com";
   wrap.appendChild(input);
-  const btn = document.createElement("button"); btn.className = "btn"; btn.style.width = "100%"; btn.textContent = "Send sign in link";
+  const btn = document.createElement("button"); btn.className = "btn secondary"; btn.style.width = "100%"; btn.textContent = "Send sign in link instead";
   btn.onclick = () => { if (input.value) sendMagicLink(input.value); };
   wrap.appendChild(btn);
   if (state.loginStatus) { const p = document.createElement("p"); p.className = "subtitle"; p.style.marginTop = "12px"; p.textContent = state.loginStatus; wrap.appendChild(p); }
@@ -262,7 +278,16 @@ function renderShell() {
     item.onclick = () => { state.tab = id; render(); };
     sidebar.appendChild(item);
   });
-  const signOut = document.createElement("div"); signOut.className = "nav-item"; signOut.style.marginTop = "20px"; signOut.textContent = "Sign out";
+  const setPw = document.createElement("div"); setPw.className = "nav-item"; setPw.style.marginTop = "20px"; setPw.textContent = "Set a password";
+  setPw.onclick = async () => {
+    const newPw = prompt("Set a password for this admin account (at least 6 characters):");
+    if (!newPw) return;
+    if (newPw.length < 6) { alert("Password needs to be at least 6 characters."); return; }
+    const { error } = await sb.auth.updateUser({ password: newPw });
+    alert(error ? "Couldn't set password: " + error.message : "Password set. You can now sign in with email and password next time.");
+  };
+  sidebar.appendChild(setPw);
+  const signOut = document.createElement("div"); signOut.className = "nav-item"; signOut.style.marginTop = "6px"; signOut.textContent = "Sign out";
   signOut.onclick = async () => { await sb.auth.signOut(); state.screen = "login"; state.user = null; alreadyLoaded = false; render(); };
   sidebar.appendChild(signOut);
   container.appendChild(sidebar);
