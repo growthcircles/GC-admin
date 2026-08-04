@@ -71,7 +71,7 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAACsgAAAnoCAYAAADdw7b/
 let state = {
   screen: "loading", user: null, role: null, tab: "overview",
   courses: {}, learnerStats: [], adminGroups: [], adminGroupMembers: [], adminAssignments: [],
-  learnerFilter: "all", loginStatus: ""
+  learnerFilter: "all", loginStatus: "", editingCourseId: null, editingModuleId: null, achievements: []
 };
 let alreadyLoaded = false;
 
@@ -103,6 +103,7 @@ async function loadAll() {
 
   await loadLearnerStats();
   await loadAdminGroupsData();
+  await loadAchievements();
   state.screen = "app"; render();
 }
 
@@ -141,18 +142,11 @@ async function addCourse(id, title, icon) {
   await loadAll();
 }
 async function deleteCourse(id) { await sb.from("courses").delete().eq("id", id); await loadAll(); }
-async function addModule(form) {
-  const missing = [];
-  if (!form.id) missing.push("Module ID");
-  if (!form.courseId) missing.push("Course");
-  if (!form.title) missing.push("Title");
-  if (!form.quizQuestion) missing.push("Quiz question");
-  if (form.questionType === "match" && (!form.matchPairs || form.matchPairs.length === 0)) missing.push("at least one match pair");
-  if (missing.length > 0) { alert("Missing before this can be saved: " + missing.join(", ")); return; }
+function buildModulePayload(form) {
   const payload = {
-    id: form.id, course_id: form.courseId, title: form.title, read_content: form.read,
-    read_time: form.readTime, tip: form.tip, quiz_question: form.quizQuestion, question_type: form.questionType,
-    sort_order: (state.courses[form.courseId] ? state.courses[form.courseId].modules.length : 0) + 1
+    title: form.title, read_content: form.read, read_time: form.readTime, tip: form.tip,
+    quiz_question: form.quizQuestion, question_type: form.questionType,
+    quiz_options: null, quiz_correct_index: null, quiz_correct_indices: null, match_pairs: null
   };
   if (form.questionType === "multiple_choice") {
     payload.quiz_options = JSON.stringify([form.opt1, form.opt2, form.opt3].filter(Boolean));
@@ -167,11 +161,43 @@ async function addModule(form) {
     payload.match_pairs = JSON.stringify((form.matchPairs || []).filter(p => p.left && p.right));
     payload.quiz_options = JSON.stringify([]);
   }
+  return payload;
+}
+async function addModule(form) {
+  const missing = [];
+  if (!form.id) missing.push("Module ID");
+  if (!form.courseId) missing.push("Course");
+  if (!form.title) missing.push("Title");
+  if (!form.quizQuestion) missing.push("Quiz question");
+  if (form.questionType === "match" && (!form.matchPairs || form.matchPairs.length === 0)) missing.push("at least one match pair");
+  if (missing.length > 0) { alert("Missing before this can be saved: " + missing.join(", ")); return; }
+  const payload = buildModulePayload(form);
+  payload.id = form.id; payload.course_id = form.courseId;
+  payload.sort_order = (state.courses[form.courseId] ? state.courses[form.courseId].modules.length : 0) + 1;
   const { error } = await sb.from("modules").insert(payload);
   if (error) { alert("Couldn't save: " + error.message); return; }
   await loadAll();
 }
+async function updateModule(id, form) {
+  const missing = [];
+  if (!form.title) missing.push("Title");
+  if (!form.quizQuestion) missing.push("Quiz question");
+  if (form.questionType === "match" && (!form.matchPairs || form.matchPairs.length === 0)) missing.push("at least one match pair");
+  if (missing.length > 0) { alert("Missing before this can be saved: " + missing.join(", ")); return; }
+  const payload = buildModulePayload(form);
+  const { error } = await sb.from("modules").update(payload).eq("id", id);
+  if (error) { alert("Couldn't save: " + error.message); return; }
+  state.editingModuleId = null;
+  await loadAll();
+}
 async function deleteModule(id) { await sb.from("modules").delete().eq("id", id); await loadAll(); }
+async function updateCourse(id, title, icon) {
+  if (!title) { alert("Title is required."); return; }
+  const { error } = await sb.from("courses").update({ title, icon }).eq("id", id);
+  if (error) { alert("Couldn't save: " + error.message); return; }
+  state.editingCourseId = null;
+  await loadAll();
+}
 
 // ---- Groups & assignments ----
 async function createGroup(name) { if (!name) return; await sb.from("groups").insert({ name }); await loadAdminGroupsData(); render(); }
@@ -231,7 +257,7 @@ function renderShell() {
   const container = document.createElement("div"); container.id = "app"; container.style.display = "flex"; container.style.width = "100%";
   const sidebar = document.createElement("div"); sidebar.className = "sidebar";
   sidebar.innerHTML = `<img src="${LOGO}" alt="">`;
-  [["overview", "Overview"], ["learners", "Learner Progress"], ["content", "Content"], ["groups", "Groups"]].forEach(([id, label]) => {
+  [["overview", "Overview"], ["learners", "Learner Progress"], ["content", "Content"], ["groups", "Groups"], ["achievements", "Achievements"]].forEach(([id, label]) => {
     const item = document.createElement("div"); item.className = "nav-item" + (state.tab === id ? " active" : ""); item.textContent = label;
     item.onclick = () => { state.tab = id; render(); };
     sidebar.appendChild(item);
@@ -245,7 +271,8 @@ function renderShell() {
   if (state.tab === "overview") renderOverview(main);
   else if (state.tab === "learners") renderLearners(main);
   else if (state.tab === "content") renderContent(main);
-  else renderGroups(main);
+  else if (state.tab === "groups") renderGroups(main);
+  else renderAchievements(main);
   container.appendChild(main);
   return container;
 }
@@ -317,6 +344,79 @@ function renderLearners(main) {
   main.appendChild(card);
 }
 
+function createModuleFormFields(prefix, existing) {
+  const wrap = document.createElement("div");
+  const qtype = (existing && existing.question_type) || "multiple_choice";
+  let opts = [];
+  try { opts = existing && existing.quiz_options ? JSON.parse(existing.quiz_options) : []; } catch (e) {}
+  let pairsText = "";
+  if (existing && existing.match_pairs) {
+    try { pairsText = JSON.parse(existing.match_pairs).map(p => `${p.left} = ${p.right}`).join("\n"); } catch (e) {}
+  }
+  let correctIndexVal = "";
+  if (qtype === "multi_select" && existing && existing.quiz_correct_indices) {
+    try { correctIndexVal = JSON.parse(existing.quiz_correct_indices).join(","); } catch (e) {}
+  } else if (existing && existing.quiz_correct_index !== undefined && existing.quiz_correct_index !== null) {
+    correctIndexVal = existing.quiz_correct_index;
+  }
+  wrap.innerHTML = `
+    <div class="form-grid full"><div><label>Title</label><input id="${prefix}-title" value="${existing ? existing.title.replace(/"/g, "&quot;") : ""}" placeholder="e.g. Batching your day"></div></div>
+    <div class="form-grid">
+      <div><label>Concept (the short read)</label><textarea id="${prefix}-read">${existing ? existing.read_content || "" : ""}</textarea></div>
+      <div><label>Real-world mission</label><textarea id="${prefix}-tip">${existing ? existing.tip || "" : ""}</textarea></div>
+    </div>
+    <div class="form-grid">
+      <div><label>Read time</label><input id="${prefix}-time" value="${existing ? existing.read_time || "" : ""}" placeholder="e.g. 2 min read"></div>
+      <div><label>Quiz question</label><input id="${prefix}-q" value="${existing ? (existing.quiz_question || "").replace(/"/g, "&quot;") : ""}"></div>
+    </div>
+    <div class="form-grid full"><div><label>Question type</label>
+      <select id="${prefix}-qtype">
+        <option value="multiple_choice"${qtype === "multiple_choice" ? " selected" : ""}>Multiple choice (one correct answer)</option>
+        <option value="true_false"${qtype === "true_false" ? " selected" : ""}>True / False</option>
+        <option value="multi_select"${qtype === "multi_select" ? " selected" : ""}>Multiple correct answers</option>
+        <option value="match"${qtype === "match" ? " selected" : ""}>Tap-to-match</option>
+      </select>
+    </div></div>
+    <div id="${prefix}-fields-mc-ms" class="type-fields${qtype === "multiple_choice" || qtype === "multi_select" ? " visible" : ""}">
+      <div class="form-grid">
+        <div><label>Option 1</label><input id="${prefix}-o1" value="${opts[0] || ""}"></div>
+        <div><label>Option 2</label><input id="${prefix}-o2" value="${opts[1] || ""}"></div>
+      </div>
+      <div class="form-grid">
+        <div><label>Option 3</label><input id="${prefix}-o3" value="${opts[2] || ""}"></div>
+        <div><label id="${prefix}-correct-label">Correct option (0, 1, or 2)</label><input id="${prefix}-correct" value="${correctIndexVal}" placeholder="0"></div>
+      </div>
+    </div>
+    <div id="${prefix}-fields-tf" class="type-fields${qtype === "true_false" ? " visible" : ""}">
+      <div class="form-grid full"><div><label>Correct answer</label><select id="${prefix}-tf"><option value="true"${existing && existing.quiz_correct_index === 0 ? " selected" : ""}>True</option><option value="false"${existing && existing.quiz_correct_index === 1 ? " selected" : ""}>False</option></select></div></div>
+    </div>
+    <div id="${prefix}-fields-match" class="type-fields${qtype === "match" ? " visible" : ""}">
+      <div class="form-grid full"><div><label>Pairs (one per line: term = match)</label><textarea id="${prefix}-pairs" placeholder="Active listening = Repeating back what you heard">${pairsText}</textarea></div></div>
+    </div>
+  `;
+  const qtypeSelect = wrap.querySelector(`#${prefix}-qtype`);
+  qtypeSelect.onchange = () => {
+    const t = qtypeSelect.value;
+    wrap.querySelector(`#${prefix}-fields-mc-ms`).classList.toggle("visible", t === "multiple_choice" || t === "multi_select");
+    wrap.querySelector(`#${prefix}-fields-tf`).classList.toggle("visible", t === "true_false");
+    wrap.querySelector(`#${prefix}-fields-match`).classList.toggle("visible", t === "match");
+    wrap.querySelector(`#${prefix}-correct-label`).textContent = t === "multi_select" ? "Correct options, comma separated (e.g. 0,2)" : "Correct option (0, 1, or 2)";
+  };
+  function getData() {
+    const matchPairs = wrap.querySelector(`#${prefix}-pairs`).value.split("\n")
+      .map(line => { const [l, r] = line.split("="); return { left: (l || "").trim(), right: (r || "").trim() }; })
+      .filter(p => p.left && p.right);
+    return {
+      title: wrap.querySelector(`#${prefix}-title`).value.trim(), read: wrap.querySelector(`#${prefix}-read`).value.trim(),
+      readTime: wrap.querySelector(`#${prefix}-time`).value.trim(), tip: wrap.querySelector(`#${prefix}-tip`).value.trim(),
+      quizQuestion: wrap.querySelector(`#${prefix}-q`).value.trim(), questionType: qtypeSelect.value,
+      opt1: wrap.querySelector(`#${prefix}-o1`).value.trim(), opt2: wrap.querySelector(`#${prefix}-o2`).value.trim(), opt3: wrap.querySelector(`#${prefix}-o3`).value.trim(),
+      correctIndex: wrap.querySelector(`#${prefix}-correct`).value.trim(), tfAnswer: wrap.querySelector(`#${prefix}-tf`).value, matchPairs
+    };
+  }
+  return { wrap, getData };
+}
+
 function renderContent(main) {
   main.innerHTML = `<h1>Content</h1><p class="subtitle">Add or remove courses and modules</p>`;
 
@@ -338,62 +438,13 @@ function renderContent(main) {
     <div class="form-grid">
       <div><label>Course</label><select id="m-course">${courseOpts}</select></div>
       <div><label>Module ID (short, no spaces)</label><input id="m-id" placeholder="e.g. timemgmt-3"></div>
-    </div>
-    <div class="form-grid full"><div><label>Title</label><input id="m-title" placeholder="e.g. Batching your day"></div></div>
-    <div class="form-grid">
-      <div><label>Concept (the short read)</label><textarea id="m-read"></textarea></div>
-      <div><label>Real-world mission</label><textarea id="m-tip"></textarea></div>
-    </div>
-    <div class="form-grid">
-      <div><label>Read time</label><input id="m-time" placeholder="e.g. 2 min read"></div>
-      <div><label>Quiz question</label><input id="m-q"></div>
-    </div>
-    <div class="form-grid full"><div><label>Question type</label>
-      <select id="m-qtype">
-        <option value="multiple_choice">Multiple choice (one correct answer)</option>
-        <option value="true_false">True / False</option>
-        <option value="multi_select">Multiple correct answers</option>
-        <option value="match">Tap-to-match</option>
-      </select>
-    </div></div>
-    <div id="m-fields-mc-ms" class="type-fields visible">
-      <div class="form-grid">
-        <div><label>Option 1</label><input id="m-o1"></div>
-        <div><label>Option 2</label><input id="m-o2"></div>
-      </div>
-      <div class="form-grid">
-        <div><label>Option 3</label><input id="m-o3"></div>
-        <div><label id="m-correct-label">Correct option (0, 1, or 2)</label><input id="m-correct" placeholder="0"></div>
-      </div>
-    </div>
-    <div id="m-fields-tf" class="type-fields">
-      <div class="form-grid full"><div><label>Correct answer</label><select id="m-tf"><option value="true">True</option><option value="false">False</option></select></div></div>
-    </div>
-    <div id="m-fields-match" class="type-fields">
-      <div class="form-grid full"><div><label>Pairs (one per line: term = match)</label><textarea id="m-pairs" placeholder="Active listening = Repeating back what you heard"></textarea></div></div>
-    </div>
-  `;
-  const qtypeSelect = moduleCard.querySelector("#m-qtype");
-  qtypeSelect.onchange = () => {
-    const t = qtypeSelect.value;
-    moduleCard.querySelector("#m-fields-mc-ms").classList.toggle("visible", t === "multiple_choice" || t === "multi_select");
-    moduleCard.querySelector("#m-fields-tf").classList.toggle("visible", t === "true_false");
-    moduleCard.querySelector("#m-fields-match").classList.toggle("visible", t === "match");
-    moduleCard.querySelector("#m-correct-label").textContent = t === "multi_select" ? "Correct options, comma separated (e.g. 0,2)" : "Correct option (0, 1, or 2)";
-  };
+    </div>`;
+  const addFields = createModuleFormFields("m", null);
+  moduleCard.appendChild(addFields.wrap);
   const mBtn = document.createElement("button"); mBtn.className = "btn"; mBtn.textContent = "Add module";
   mBtn.onclick = () => {
-    const matchPairs = moduleCard.querySelector("#m-pairs").value.split("\n")
-      .map(line => { const [l, r] = line.split("="); return { left: (l || "").trim(), right: (r || "").trim() }; })
-      .filter(p => p.left && p.right);
-    addModule({
-      courseId: moduleCard.querySelector("#m-course").value, id: moduleCard.querySelector("#m-id").value.trim(),
-      title: moduleCard.querySelector("#m-title").value.trim(), read: moduleCard.querySelector("#m-read").value.trim(),
-      readTime: moduleCard.querySelector("#m-time").value.trim(), tip: moduleCard.querySelector("#m-tip").value.trim(),
-      quizQuestion: moduleCard.querySelector("#m-q").value.trim(), questionType: qtypeSelect.value,
-      opt1: moduleCard.querySelector("#m-o1").value.trim(), opt2: moduleCard.querySelector("#m-o2").value.trim(), opt3: moduleCard.querySelector("#m-o3").value.trim(),
-      correctIndex: moduleCard.querySelector("#m-correct").value.trim(), tfAnswer: moduleCard.querySelector("#m-tf").value, matchPairs
-    });
+    const data = addFields.getData();
+    addModule({ ...data, courseId: moduleCard.querySelector("#m-course").value, id: moduleCard.querySelector("#m-id").value.trim() });
   };
   moduleCard.appendChild(mBtn);
   main.appendChild(moduleCard);
@@ -402,19 +453,53 @@ function renderContent(main) {
   listCard.innerHTML = "<h2>Existing content</h2>";
   Object.keys(state.courses).forEach(cid => {
     const course = state.courses[cid];
-    const row = document.createElement("div"); row.className = "row-item";
-    row.innerHTML = `<div><p class="rname">${course.icon || ""} ${course.title}</p><p class="rsub">${course.modules.length} modules</p></div>`;
-    const del = document.createElement("button"); del.className = "btn danger"; del.textContent = "Delete course";
-    del.onclick = () => { if (confirm(`Delete "${course.title}" and all its modules?`)) deleteCourse(cid); };
-    row.appendChild(del);
-    listCard.appendChild(row);
+    if (state.editingCourseId === cid) {
+      const editWrap = document.createElement("div"); editWrap.className = "row-item"; editWrap.style.display = "block";
+      editWrap.innerHTML = `<div class="form-grid">
+        <div><label>Title</label><input id="ec-title-${cid}" value="${course.title.replace(/"/g, "&quot;")}"></div>
+        <div><label>Icon</label><input id="ec-icon-${cid}" value="${course.icon || ""}"></div>
+      </div>`;
+      const saveBtn = document.createElement("button"); saveBtn.className = "btn"; saveBtn.style.marginRight = "8px"; saveBtn.textContent = "Save changes";
+      saveBtn.onclick = () => updateCourse(cid, editWrap.querySelector(`#ec-title-${cid}`).value.trim(), editWrap.querySelector(`#ec-icon-${cid}`).value.trim());
+      const cancelBtn = document.createElement("button"); cancelBtn.className = "btn secondary"; cancelBtn.textContent = "Cancel";
+      cancelBtn.onclick = () => { state.editingCourseId = null; render(); };
+      editWrap.appendChild(saveBtn); editWrap.appendChild(cancelBtn);
+      listCard.appendChild(editWrap);
+    } else {
+      const row = document.createElement("div"); row.className = "row-item";
+      row.innerHTML = `<div><p class="rname">${course.icon || ""} ${course.title}</p><p class="rsub">${course.modules.length} modules</p></div>`;
+      const btnWrap = document.createElement("div"); btnWrap.style.display = "flex"; btnWrap.style.gap = "8px";
+      const edit = document.createElement("button"); edit.className = "btn secondary"; edit.textContent = "Edit";
+      edit.onclick = () => { state.editingCourseId = cid; render(); };
+      const del = document.createElement("button"); del.className = "btn danger"; del.textContent = "Delete course";
+      del.onclick = () => { if (confirm(`Delete "${course.title}" and all its modules?`)) deleteCourse(cid); };
+      btnWrap.appendChild(edit); btnWrap.appendChild(del);
+      row.appendChild(btnWrap);
+      listCard.appendChild(row);
+    }
     course.modules.forEach(m => {
-      const mrow = document.createElement("div"); mrow.className = "row-item nested";
-      mrow.innerHTML = `<div><p class="rname">${m.title}</p><p class="rsub">${m.id} &middot; ${m.question_type || "multiple_choice"}</p></div>`;
-      const mdel = document.createElement("button"); mdel.className = "btn danger"; mdel.textContent = "Delete";
-      mdel.onclick = () => { if (confirm(`Delete module "${m.title}"?`)) deleteModule(m.id); };
-      mrow.appendChild(mdel);
-      listCard.appendChild(mrow);
+      if (state.editingModuleId === m.id) {
+        const editCard = document.createElement("div"); editCard.className = "row-item nested"; editCard.style.display = "block";
+        const editFields = createModuleFormFields("em-" + m.id, m);
+        editCard.appendChild(editFields.wrap);
+        const saveBtn = document.createElement("button"); saveBtn.className = "btn"; saveBtn.style.marginRight = "8px"; saveBtn.textContent = "Save changes";
+        saveBtn.onclick = () => updateModule(m.id, editFields.getData());
+        const cancelBtn = document.createElement("button"); cancelBtn.className = "btn secondary"; cancelBtn.textContent = "Cancel";
+        cancelBtn.onclick = () => { state.editingModuleId = null; render(); };
+        editCard.appendChild(saveBtn); editCard.appendChild(cancelBtn);
+        listCard.appendChild(editCard);
+      } else {
+        const mrow = document.createElement("div"); mrow.className = "row-item nested";
+        mrow.innerHTML = `<div><p class="rname">${m.title}</p><p class="rsub">${m.id} &middot; ${m.question_type || "multiple_choice"}</p></div>`;
+        const mBtnWrap = document.createElement("div"); mBtnWrap.style.display = "flex"; mBtnWrap.style.gap = "8px";
+        const medit = document.createElement("button"); medit.className = "btn secondary"; medit.textContent = "Edit";
+        medit.onclick = () => { state.editingModuleId = m.id; render(); };
+        const mdel = document.createElement("button"); mdel.className = "btn danger"; mdel.textContent = "Delete";
+        mdel.onclick = () => { if (confirm(`Delete module "${m.title}"?`)) deleteModule(m.id); };
+        mBtnWrap.appendChild(medit); mBtnWrap.appendChild(mdel);
+        mrow.appendChild(mBtnWrap);
+        listCard.appendChild(mrow);
+      }
     });
   });
   main.appendChild(listCard);
@@ -493,6 +578,89 @@ function renderGroups(main) {
     assignListCard.appendChild(row);
   });
   main.appendChild(assignListCard);
+}
+
+async function loadAchievements() {
+  const { data } = await sb.from("achievements").select("*").order("created_at");
+  state.achievements = data || [];
+}
+async function createAchievement(form) {
+  if (!form.name || !form.ruleType || !form.ruleValue) { alert("Name, rule type, and value are all required."); return; }
+  if (form.ruleType === "course_complete" && !form.ruleCourseId) { alert("Pick a course for a course-complete achievement."); return; }
+  const { error } = await sb.from("achievements").insert({
+    name: form.name, description: form.description, icon: form.icon || "\uD83C\uDFC5",
+    rule_type: form.ruleType, rule_value: parseInt(form.ruleValue, 10) || 0,
+    rule_course_id: form.ruleType === "course_complete" ? form.ruleCourseId : null
+  });
+  if (error) { alert("Couldn't save: " + error.message); return; }
+  await loadAchievements(); render();
+}
+async function deleteAchievement(id) { await sb.from("achievements").delete().eq("id", id); await loadAchievements(); render(); }
+
+function ruleDescription(a) {
+  if (a.rule_type === "streak") return `Streak reaches ${a.rule_value} days`;
+  if (a.rule_type === "mission_count") return `${a.rule_value} missions completed`;
+  if (a.rule_type === "quiz_count") return `${a.rule_value} quizzes completed`;
+  if (a.rule_type === "discussion_count") return `${a.rule_value} discussion posts`;
+  if (a.rule_type === "course_complete") {
+    const c = state.courses[a.rule_course_id];
+    return `Finishes "${c ? c.title : a.rule_course_id}" completely`;
+  }
+  return a.rule_type;
+}
+
+function renderAchievements(main) {
+  main.innerHTML = `<h1>Achievements</h1><p class="subtitle">Define badges by rule, no code changes needed to add new ones</p>`;
+
+  const form = document.createElement("div"); form.className = "card";
+  const courseOpts = Object.keys(state.courses).map(id => `<option value="${id}">${state.courses[id].title}</option>`).join("");
+  form.innerHTML = `<h2>Create an achievement</h2>
+    <div class="form-grid">
+      <div><label>Name</label><input id="ac-name" placeholder="e.g. Sharpshooter"></div>
+      <div><label>Icon (one emoji)</label><input id="ac-icon" placeholder="e.g. \uD83C\uDFAF"></div>
+    </div>
+    <div class="form-grid full"><div><label>Description</label><input id="ac-desc" placeholder="e.g. Score 100% on 3 quizzes"></div></div>
+    <div class="form-grid">
+      <div><label>Rule type</label>
+        <select id="ac-type">
+          <option value="streak">Streak reaches X days</option>
+          <option value="mission_count">X missions completed</option>
+          <option value="quiz_count">X quizzes completed</option>
+          <option value="discussion_count">X discussion posts</option>
+          <option value="course_complete">Finishes a specific course</option>
+        </select>
+      </div>
+      <div><label id="ac-value-label">Value (X)</label><input id="ac-value" placeholder="e.g. 7"></div>
+    </div>
+    <div class="form-grid full" id="ac-course-wrap" style="display:none;"><div><label>Course</label><select id="ac-course">${courseOpts}</select></div></div>
+  `;
+  const typeSelect = form.querySelector("#ac-type");
+  typeSelect.onchange = () => {
+    const isCourseComplete = typeSelect.value === "course_complete";
+    form.querySelector("#ac-course-wrap").style.display = isCourseComplete ? "" : "none";
+    form.querySelector("#ac-value-label").textContent = isCourseComplete ? "Value (unused, leave as 1)" : "Value (X)";
+  };
+  const btn = document.createElement("button"); btn.className = "btn"; btn.textContent = "Create achievement";
+  btn.onclick = () => createAchievement({
+    name: form.querySelector("#ac-name").value.trim(), icon: form.querySelector("#ac-icon").value.trim(),
+    description: form.querySelector("#ac-desc").value.trim(), ruleType: typeSelect.value,
+    ruleValue: form.querySelector("#ac-value").value.trim() || "1", ruleCourseId: form.querySelector("#ac-course").value
+  });
+  form.appendChild(btn);
+  main.appendChild(form);
+
+  const listCard = document.createElement("div"); listCard.className = "card";
+  listCard.innerHTML = "<h2>Existing achievements</h2>";
+  if (state.achievements.length === 0) listCard.innerHTML += '<p class="empty">None yet, learners see an empty Achievements tab until you add some.</p>';
+  state.achievements.forEach(a => {
+    const row = document.createElement("div"); row.className = "row-item";
+    row.innerHTML = `<div><p class="rname">${a.icon || ""} ${a.name}</p><p class="rsub">${a.description || ""} &middot; ${ruleDescription(a)}</p></div>`;
+    const del = document.createElement("button"); del.className = "btn danger"; del.textContent = "Delete";
+    del.onclick = () => { if (confirm(`Delete achievement "${a.name}"?`)) deleteAchievement(a.id); };
+    row.appendChild(del);
+    listCard.appendChild(row);
+  });
+  main.appendChild(listCard);
 }
 
 init();
